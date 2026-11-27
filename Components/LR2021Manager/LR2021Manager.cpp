@@ -271,6 +271,7 @@ void LR2021Manager ::txComplete(RadioSlot& r, Fw::Success status) {
             // Relay frames are outside the com flow: just free the buffer.
             r.relayFrame = false;
             this->deallocate_out(0, buffer);
+            this->relayDone(status == Fw::Success::SUCCESS);
             return;
         }
         if (this->isConnected_dataReturnOut_OutputPort(0)) {
@@ -932,23 +933,49 @@ void LR2021Manager ::relayIn_handler(FwIndexType portNum, Fw::Buffer& data, cons
 }
 
 void LR2021Manager ::relayUplink(Fw::Buffer& data) {
-    // Full route: all ground uplink goes to radio 0 for now.
-    // TODO: parse the CCSDS primary-header APID and route to the radio
-    // configured for that APID (per-APID route table), so multiple uplink
-    // targets can share the host UART.
-    const FwIndexType idx = 0;
+    // The RELAY route (unset: radio 0, the ground uplink relay's target)
+    const FwIndexType idx = this->m_txRoute[RELAY_ROUTE];
+
+    // UART target: synchronous send of the verbatim frame (no frame-count re-stamp)
+    if (idx == UART_RADIO) {
+        Drv::ByteStreamStatus st = Drv::ByteStreamStatus::OTHER_ERROR;
+        if (data.isValid() && (data.getSize() > 0) && this->isConnected_drvSendOut_OutputPort(0)) {
+            st = Drv::ByteStreamStatus::SEND_RETRY;
+            for (FwIndexType i = 0; (st == Drv::ByteStreamStatus::SEND_RETRY) && (i < UART_RETRY_LIMIT); i++) {
+                st = this->drvSendOut_out(0, data);
+            }
+        }
+        if (st != Drv::ByteStreamStatus::OP_OK) {
+            this->log_WARNING_HI_TxFrameDropped(static_cast<U8>(idx));
+        }
+        this->deallocate_out(0, data);
+        this->relayDone(st == Drv::ByteStreamStatus::OP_OK);
+        return;
+    }
+
+    // No radio behind the route (SDR / host / disabled): not sent
+    if (idx >= NUM_RADIOS) {
+        if (idx != DISABLED_RADIO) {
+            this->log_WARNING_HI_TxFrameDropped(static_cast<U8>(idx));
+        }
+        this->deallocate_out(0, data);
+        this->relayDone(false);
+        return;
+    }
     RadioSlot& r = this->m_radio[idx];
 
     // Drop the relay while a BER test owns this radio (it is mid raw test TX/RX).
     if (this->m_ber.active && ((idx == this->m_ber.txRadio) || (idx == this->m_ber.rxRadio))) {
         DEBUG("radio %d uplink relay dropped (BER test active)", static_cast<int>(idx));
         this->deallocate_out(0, data);
+        this->relayDone(false);
         return;
     }
 
     if (r.poweredOff) {
         DEBUG("radio %d uplink relay dropped (powered off)", static_cast<int>(idx));
         this->deallocate_out(0, data);
+        this->relayDone(false);
         return;
     }
 
@@ -977,6 +1004,14 @@ void LR2021Manager ::relayUplink(Fw::Buffer& data) {
               static_cast<unsigned>(len), static_cast<int>(r.workingBuffer.isValid() || r.txInFlight));
         this->log_WARNING_HI_TxFrameDropped(static_cast<U8>(idx));
         this->deallocate_out(0, data);
+        this->relayDone(false);
+    }
+}
+
+void LR2021Manager ::relayDone(bool sent) {
+    if (this->isConnected_relayStatusOut_OutputPort(0)) {
+        Fw::Success status = sent ? Fw::Success::SUCCESS : Fw::Success::FAILURE;
+        this->relayStatusOut_out(0, status);
     }
 }
 
@@ -1184,6 +1219,9 @@ void LR2021Manager ::RadioTxRoute_cmdHandler(FwOpcodeType opCode,
                       (LR2021Manager_RouteTarget::HOST == HOST_RADIO) &&
                       (LR2021Manager_RouteTarget::DISABLED == DISABLED_RADIO),
                   "RouteTarget values must be the route-table targets");
+    static_assert((LR2021Manager_RouteQueue::BEACON == BEACON_ROUTE) && (LR2021Manager_RouteQueue::RELAY == RELAY_ROUTE) &&
+                      (RELAY_ROUTE < TX_ROUTE_TABLE_SIZE),
+                  "RouteQueue BEACON / RELAY values must be their route-table entries");
     if (((target == LR2021Manager_RouteTarget::SDR) && !this->isConnected_sdrOut_OutputPort(0)) ||
         ((target == LR2021Manager_RouteTarget::HOST) && !this->isConnected_hostOut_OutputPort(0))) {
         this->log_WARNING_LO_BadRouteTarget(target);

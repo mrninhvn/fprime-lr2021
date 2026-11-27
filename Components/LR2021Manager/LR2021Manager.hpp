@@ -772,6 +772,9 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     //! Route-table entry of the beacon frames (RouteQueue::BEACON).
     static constexpr FwIndexType BEACON_ROUTE = 3;
 
+    //! Route-table entry of the relayed frames (RouteQueue::RELAY, relayIn).
+    static constexpr FwIndexType RELAY_ROUTE = 4;
+
     //! Largest TM frame this component frames / stamps, in bytes.
     static constexpr U16 TM_FRAME_MAX_SIZE = 256;
 
@@ -869,12 +872,15 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     //! Count and report a beacon that was not sent.
     void beaconDropped(FwIndexType target);
 
-    //! Ground uplink relay: transmit the bytes in \p data over the radio.
-    //! Full route to radio 0 for now (TODO: route by CCSDS APID). Takes
-    //! ownership of \p data: the slot keeps it as its working frame while LBT
+    //! Relay: transmit the bytes in \p data verbatim on the RELAY route
+    //! (radio 0 unless setTxRoute(RouteQueue::RELAY, ...) says otherwise; a radio,
+    //! the UART or nothing). Takes ownership of \p data: the slot keeps it as its working frame while LBT
     //! may hold it, and frees it once the frame is sent or dropped (a frame
     //! arriving while the radio is busy is dropped).
     void relayUplink(Fw::Buffer& data);
+
+    //! A relayIn frame is done: report it on relayStatusOut (if connected).
+    void relayDone(bool sent);
 
     // ----------------------------------------------------------------------
     // BER test state (RadioBerTest command, driven by run())

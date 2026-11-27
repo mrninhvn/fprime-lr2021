@@ -33,12 +33,14 @@ module LR2021 {
         @ TELEMETRY=1, FILE=Svc.ComQueue.COM_PORT_COUNT+0=2): must be kept in
         @ sync with the ComCcsds subtopology's queue layout. BEACON (3) is not a
         @ ComQueue queue: it is the route-table entry of the beacon frames this
-        @ component builds itself (beaconIn).
+        @ component builds itself (beaconIn). RELAY (4) is not one either: it is
+        @ the route-table entry of the complete frames relayed verbatim (relayIn).
         enum RouteQueue {
             EVT @< Event packets (ComQueue EVENTS queue)
             TLM @< Telemetry packets (ComQueue TELEMETRY queue)
             FILE @< File downlink buffers (ComQueue FILE buffer queue)
             BEACON @< Beacon frames framed by this component (beaconIn)
+            RELAY @< Complete frames relayed verbatim (relayIn)
         }
 
         @ Downlink route target of RadioTxRoute. Values are the route-table
@@ -152,11 +154,17 @@ module LR2021 {
         # Relay TX (uplink routing target)
         # ----------------------------------------------------------------------
 
-        @ Complete frame to relay out the radio, verbatim (fire-and-forget).
-        @ Wired from the APID router's radioOut: frames whose APID routes to a
-        @ satellite are transmitted here and the buffer is freed after TX.
+        @ Complete frame to relay out, verbatim (fire-and-forget), on the RELAY
+        @ route (radio 0 unless set otherwise; frame counts not re-stamped).
+        @ Wired from the APID router's radioOut (frames whose APID routes to a
+        @ satellite) or from a host OBC link (frames the host sends for this
+        @ board's radio). The buffer is freed once sent or dropped.
         @ Async so radio TX runs on this component's thread, serialized with run().
         async input port relayIn: Svc.ComDataWithContext
+
+        @ Outcome of each relayIn frame, when connected: SUCCESS once sent,
+        @ FAILURE when dropped (radio busy or off, route disabled, send error)
+        output port relayStatusOut: Fw.SuccessCondition
 
         # ----------------------------------------------------------------------
         # Beacon TX
@@ -255,7 +263,7 @@ module LR2021 {
         @ other routes. Mirrors the topology's setTxRoute() call, callable from
         @ the ground. Takes effect on the next frame of that queue.
         async command RadioTxRoute(
-            source: RouteQueue @< Downlink source to retarget (EVT / TLM / FILE / BEACON)
+            source: RouteQueue @< Downlink source to retarget (EVT / TLM / FILE / BEACON / RELAY)
             target: RouteTarget @< UHF, S_BAND, UART, SDR, HOST or DISABLED
         )
 
