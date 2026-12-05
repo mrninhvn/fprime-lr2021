@@ -291,6 +291,13 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     //! the topology (e.g. route the FILE buffer queue to the S-band radio).
     void setTxRoute(FwIndexType comQueueIndex, FwIndexType radioIdx);
 
+    //! Transmit on the radios only while PolyDb entry \p entry (U8, read
+    //! through getPoly) is valid and not 0: until then their frames are
+    //! discarded and the TX tests refused. RX and the UART / SDR / host routes
+    //! are not concerned. Called from the topology, before the radios are set
+    //! up. Never called: always allowed.
+    void setTxAllowEntry(const Svc::PolyDbCfg::PolyDbEntry& entry);
+
     //! Enable TM framing in this component: the beacon frames built from
     //! beaconIn, and the egress frame-count ownership. \p scid / \p vcid are
     //! those of the F Prime TM frames (the framer's), \p frameSize the fixed
@@ -752,14 +759,6 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
                                   Fw::Enabled burst     //!< ENABLED = burst downlink
                                   ) override;
 
-    //! Handler implementation for command RadioTxEnable
-    //!
-    //! RF allowed: start (TRUE) or stop (FALSE) the TX cycle
-    void RadioTxEnable_cmdHandler(FwOpcodeType opCode,  //!< The opcode
-                                  U32 cmdSeq,           //!< The command sequence number
-                                  bool enable           //!< TRUE: start the TX cycle; FALSE: stop it
-                                  ) override;
-
   private:
     // ----------------------------------------------------------------------
     // Downlink routing / com status helpers
@@ -807,6 +806,10 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     //! RadioPower OFF: drop every frame slot \p r holds, cut its load switch
     //! and keep the com flow open. Until radioPowerOn() the chip is not accessed.
     void radioPowerOff(RadioSlot& r);
+
+    //! Radio TX allowed: the RF allowed flag, and never S-band on a NiceRF (it only has the UHF antenna).
+    //! \p freq_hz 0 = the TX frequency of the radio
+    bool txAllowed(const RadioSlot& r, U32 freq_hz = 0) const;
 
     //! RadioPower ON after radioPowerOff(): radioInit(), then restore the mode,
     //! frequency and power the radio had. \return true when the radio is back up
@@ -936,51 +939,16 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     BerTest m_ber;                  //!< Running / last BER test state
     FwIndexType m_txRoute[TX_ROUTE_TABLE_SIZE] = {0};  //!< comQueueIndex -> radio
 
-    // ----------------------------------------------------------------------
-    // TX cycle (RadioTxEnable, LR2021TxCycle.cpp)
-    // ----------------------------------------------------------------------
+    // RF allowed flag (setTxAllowEntry)
+    Svc::PolyDbCfg::PolyDbEntry m_txAllowEntry;  //!< PolyDb entry of the flag
+    bool m_txGated = false;                      //!< setTxAllowEntry() was called
+    bool m_txAllowed = true;                     //!< No radio transmits while false
+    U32 m_txAllowTicks = 0;                      //!< run() ticks since the last read
+    bool m_firstRun = true;                      //!< First run() after the boot setup
 
-    //! Downlink queues the TX cycle routes: EVT, TLM, FILE (RouteQueue values)
-    static constexpr FwIndexType TX_CYCLE_QUEUES = 3;
+    //! From run(): read the RF allowed flag every LR2021_TX_ALLOW_TICKS
+    void txAllowService();
 
-    //! A radio link: what a slot is set to
-    struct TxLink {
-        RadioMode mode;
-        U32 txFreqHz;
-        U32 rxFreqHz;
-        I8 powerDbm;
-    };
-
-    LR2021Manager_TxCyclePhase m_txPhase = LR2021Manager_TxCyclePhase::OFF;  //!< Current phase
-    Os::RawTime m_txPhaseStart;                     //!< When the phase was entered
-    U32 m_txServiceTicks = 0;                       //!< run() ticks since the last check
-    bool m_txBootChecked = false;                   //!< PRM_COM_TX_CYCLE read after the boot setup
-    U32 m_txCycleTimeRx = 0;                        //!< PRM_MODE_LAST_TIME_RX_COM when the cycle started
-    bool m_txCycleTimeRxValid = false;              //!< ... and whether it was stored then
-    TxLink m_txFallback[NUM_RADIOS];                //!< Links when the cycle started (parameter not stored)
-    FwIndexType m_txFallbackRoute[TX_CYCLE_QUEUES] = {0};  //!< Routes when the cycle started
-
-    //! The parameter database is connected and this build knows the PRM_COM_* IDs
-    bool txCycleAvailable();
-    //! First run() after the boot setup: carry on a cycle that was running at the reset
-    void txCycleBoot();
-    //! Start the cycle from its first phase (the links and routes now are the fallbacks)
-    void txCycleStart();
-    //! End the cycle: default links and routes back, running flag cleared
-    void txCycleStop();
-    //! From run(): next phase when the time is over, stop at the first ground command
-    void txCycleService();
-    //! Set the radios and routes of a phase (OFF: the defaults)
-    void txCycleEnter(LR2021Manager_TxCyclePhase phase);
-    //! Default link of radio idx: PRM_COM_RADIOn_* where stored, else the fallback
-    TxLink txCycleLink(FwIndexType idx);
-    //! Put radio idx on a link (powered on first if off)
-    bool txCycleApply(FwIndexType idx, const TxLink& link);
-    //! Save the running flag
-    void txCycleSaveRunning(bool running);
-    //! Read a parameter; false when not stored
-    template <typename T>
-    bool txCyclePrm(FwPrmIdType id, T& value);
     RxSink m_rxSink = RxSink::DATA_OUT;                 //!< Destination for received packets
     bool m_comOpen = false;         //!< Initial comStatus READY emitted / flow open
     ComCfg::FrameContext m_sdrContext;  //!< Context of the framer frame out on sdrOut (one credit, one frame)

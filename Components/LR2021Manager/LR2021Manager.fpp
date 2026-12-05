@@ -61,14 +61,6 @@ module LR2021 {
             RX @< RX (rest) frequency
         }
 
-        @ Phase of the TX cycle (RadioTxEnable)
-        enum TxCyclePhase: U8 {
-            OFF = 0 @< Not running: the default links and routes
-            NICERF = 1 @< Radio 0 on its link, every downlink to it, radio 1 off
-            REYAX_UHF = 2 @< Radio 1 on the link of radio 0, every downlink to it, radio 0 off
-            REYAX_SBAND = 3 @< Radio 1 on its own link, every downlink to it, radio 0 off
-        }
-
 
         # ----------------------------------------------------------------------
         # Com adapter interface (Svc.Com), routed by frame context.
@@ -189,16 +181,8 @@ module LR2021 {
         @ Publish LR2021 die temperature and last-packet RSSI to the PolyDb
         output port setPoly: Svc.Poly
 
-        # ----------------------------------------------------------------------
-        # Parameter database (TX cycle): PRM_COM_* links / routes / running
-        # flag, PRM_MODE_LAST_TIME_RX_COM. Unconnected: no TX cycle
-        # ----------------------------------------------------------------------
-
-        @ Read a parameter of the TX cycle
-        output port prmGetOut: Fw.PrmGet
-
-        @ Write the TX cycle running flag (PRM_COM_TX_CYCLE)
-        output port prmSetOut: Fw.PrmSet
+        @ Read the RF allowed flag (setTxAllowEntry). Unconnected: always allowed
+        output port getPoly: Svc.Poly
 
         # ----------------------------------------------------------------------
         # Commands
@@ -356,19 +340,6 @@ module LR2021 {
             burst: Fw.Enabled @< ENABLED = burst downlink, DISABLED = one frame per credit
         )
 
-        @ RF allowed (MissionController LEOP, TransmitCom). With the parameter
-        @ database connected, TRUE starts the TX cycle: radio 0 on its link for
-        @ LR2021_TX_CYCLE_NICERF_S, radio 1 on the link of radio 0 for
-        @ LR2021_TX_CYCLE_REYAX_UHF_S, radio 1 on its own link for
-        @ LR2021_TX_CYCLE_SBAND_S, again; every downlink to the radio of the
-        @ phase, the other one off. It goes on after a reset, until the first
-        @ ground command (PRM_MODE_LAST_TIME_RX_COM changes) or FALSE, which
-        @ restore the default links and routes (PRM_COM_*). Without the
-        @ parameter database: nothing to do, OK.
-        async command RadioTxEnable(
-            enable: bool @< TRUE: start the TX cycle; FALSE: stop it
-        ) opcode 0x100
-
         # ----------------------------------------------------------------------
         # Events
         # ----------------------------------------------------------------------
@@ -412,14 +383,6 @@ module LR2021 {
         @ RadioTxTest finished: normal continuous RX restored
         event TxTestDone(radio: U8) severity activity high \
             format "Radio {} TX test done, RX restored"
-
-        @ TX cycle entered a phase (OFF: ended, default links and routes restored)
-        event TxCycleSet(cycle_phase: TxCyclePhase) severity activity high \
-            format "TX cycle phase {}"
-
-        @ TX cycle could not put a radio on a link
-        event TxCycleRadioError(radio: U8, cycle_phase: TxCyclePhase) severity warning high \
-            format "TX cycle: radio {} not set up for phase {}"
 
         @ RadioTxTest given a mode other than FSK/FLRC (e.g. CW), or the test
         @ carrier / RX restore failed to key

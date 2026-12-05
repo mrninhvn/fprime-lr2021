@@ -5,6 +5,7 @@
 // ======================================================================
 
 #include "Components/LR2021Manager/LR2021Manager.hpp"
+#include "Components/LR2021Manager/LR2021Cfg.hpp"
 
 #include <Fw/Types/Assert.hpp>
 #include <cstdio>
@@ -196,6 +197,12 @@ void LR2021Manager ::setTxRoute(FwIndexType comQueueIndex, FwIndexType radioIdx)
     this->m_txRoute[comQueueIndex] = radioIdx;
 }
 
+void LR2021Manager ::setTxAllowEntry(const Svc::PolyDbCfg::PolyDbEntry& entry) {
+    this->m_txAllowEntry = entry;
+    this->m_txGated = true;
+    this->m_txAllowed = false;
+}
+
 void LR2021Manager ::setRxSink(RxSink sink) {
     this->m_rxSink = sink;
 }
@@ -356,7 +363,7 @@ bool LR2021Manager ::setMode(FwIndexType idx, RadioMode mode, U32 freq_hz, I8 po
     FW_ASSERT((idx >= 0) && (idx < NUM_RADIOS), static_cast<FwAssertArgType>(idx));
     RadioSlot& r = this->m_radio[idx];
 
-    if (r.poweredOff) {
+    if (r.poweredOff || ((mode == RadioMode::CW) && !this->txAllowed(r, freq_hz))) {
         return false;
     }
 
@@ -426,6 +433,13 @@ bool LR2021Manager ::setMode(FwIndexType idx, RadioMode mode, U32 freq_hz, I8 po
     return ok;
 }
 
+bool LR2021Manager ::txAllowed(const RadioSlot& r, U32 freq_hz) const {
+    if (freq_hz == 0U) {
+        freq_hz = (r.txFreqHz != 0U) ? r.txFreqHz : r.freqHz;
+    }
+    return this->m_txAllowed && !((r.moduleType == ModuleType::NICERF) && isHfBand(freq_hz));
+}
+
 bool LR2021Manager ::txCw(FwIndexType idx, U32 freq_hz, I8 power_dbm) {
     // Thin wrapper: all the actual CW keying (band/PA setup via fskInit,
     // STANDBY_XOSC, then set_tx_test_mode) lives in setMode()'s RadioMode::CW
@@ -440,7 +454,7 @@ bool LR2021Manager ::txTest(FwIndexType idx, RadioMode mode, U32 freq_hz, I8 pow
         return false;
     }
     RadioSlot& r = this->m_radio[idx];
-    if (r.poweredOff) {
+    if (r.poweredOff || !this->txAllowed(r, freq_hz)) {
         return false;
     }
 
@@ -509,13 +523,13 @@ bool LR2021Manager ::txTest(FwIndexType idx, RadioMode mode, U32 freq_hz, I8 pow
 // ----------------------------------------------------------------------
 
 void LR2021Manager ::run_handler(FwIndexType portNum, U32 context) {
-    // TX cycle: carried on after a reset (first tick, once the topology set
-    // the radios up), then its clock and the first ground command
-    if (!this->m_txBootChecked) {
-        this->m_txBootChecked = true;
-        this->txCycleBoot();
+    if (this->m_firstRun) {
+        this->m_firstRun = false;
+        // Beacon RSSI fields: 0 until the first packet is received
+        this->sendRssiPoly(Svc::PolyDbCfg::PolyDbEntry::POLYDB_ENTRY_OBC_FLRC_RSSI, 0);
+        this->sendRssiPoly(Svc::PolyDbCfg::PolyDbEntry::POLYDB_ENTRY_OBC_FSK_RSSI, 0);
     }
-    this->txCycleService();
+    this->txAllowService();
 
     // Poll radio IRQs (TX done / RX done / errors) on every radio.
     for (FwIndexType i = 0; i < NUM_RADIOS; i++) {
@@ -569,6 +583,27 @@ void LR2021Manager ::run_handler(FwIndexType portNum, U32 context) {
     // service above already cleared txInFlight / tallied any RX_DONE this
     // tick, so berDrive() can send the next packet or finalize now.
     this->berDrive();
+}
+
+void LR2021Manager ::txAllowService() {
+    if (!this->m_txGated || !this->isConnected_getPoly_OutputPort(0)) {
+        return;
+    }
+    if (this->m_txAllowTicks > 0U) {
+        this->m_txAllowTicks--;
+        return;
+    }
+    this->m_txAllowTicks = LR2021_TX_ALLOW_TICKS - 1U;
+
+    Svc::MeasurementStatus status = Svc::MeasurementStatus::FAILURE;
+    Fw::Time stamp;
+    Fw::PolyType value;
+    this->getPoly_out(0, this->m_txAllowEntry, status, stamp, value);
+    U8 allow = 0U;
+    if ((status == Svc::MeasurementStatus::OK) && value.isU8()) {
+        value.get(allow);
+    }
+    this->m_txAllowed = (allow != 0U);
 }
 
 void LR2021Manager ::startPendingFramer(FwIndexType idx) {
@@ -797,8 +832,9 @@ void LR2021Manager ::dataIn_handler(FwIndexType portNum,
 
     RadioSlot& r = this->m_radio[idx];
 
-    // Radio powered off: discard like a disabled route, until POWER ON.
-    if (r.poweredOff) {
+    // Radio powered off, or RF not allowed: discard like a disabled route, until
+    // POWER ON / the flag is set.
+    if (r.poweredOff || !this->txAllowed(r)) {
         this->frameDiscard(data, context);
         return;
     }
@@ -972,8 +1008,8 @@ void LR2021Manager ::relayUplink(Fw::Buffer& data) {
         return;
     }
 
-    if (r.poweredOff) {
-        DEBUG("radio %d uplink relay dropped (powered off)", static_cast<int>(idx));
+    if (r.poweredOff || !this->txAllowed(r)) {
+        DEBUG("radio %d uplink relay dropped (powered off or RF not allowed)", static_cast<int>(idx));
         this->deallocate_out(0, data);
         this->relayDone(false);
         return;
@@ -1314,7 +1350,7 @@ void LR2021Manager ::RadioBerTest_cmdHandler(FwOpcodeType opCode,
     // accepts any non-zero length.
     const U16 min_len = (target == RadioMode::FLRC) ? FLRC_MIN_PAYLOAD : 1;
     const bool valid = (target != RadioMode::NONE) && (tx_radio != rx_radio) &&
-                       (txExt || !this->m_radio[tx_radio].poweredOff) &&
+                       (txExt || (this->txAllowed(this->m_radio[tx_radio], freq_hz) && !this->m_radio[tx_radio].poweredOff)) &&
                        (rxExt || !this->m_radio[rx_radio].poweredOff) &&
                        (num_packets >= 1) && (num_packets <= BER_MAX_PACKETS) &&
                        (payload_len >= min_len) && (payload_len <= BER_MAX_PAYLOAD);

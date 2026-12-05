@@ -231,8 +231,8 @@ void LR2021Manager ::serviceBeacon() {
     // not owned by a BER test, and its slot is free. A framer frame held back
     // by the previous beacon goes first.
     RadioSlot& r = this->m_radio[idx];
-    if (r.poweredOff) {
-        this->m_beaconPending = false;  // no waiting for POWER ON
+    if (r.poweredOff || !this->txAllowed(r)) {
+        this->m_beaconPending = false;  // no waiting for POWER ON / the RF allowed flag
         this->beaconDropped(idx);
         return;
     }
