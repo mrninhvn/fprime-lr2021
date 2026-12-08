@@ -170,10 +170,8 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
         ComCfg::FrameContext workingContext;  //!< Frame context of the in-flight TX
         bool relayFrame = false;    //!< workingBuffer came from relayIn: free it when
                                     //!< done (no dataReturnOut / comStatus credit)
-        bool beaconFrame = false;   //!< workingBuffer wraps m_beaconFrame: nothing to
-                                    //!< free, no dataReturnOut / comStatus credit
-        Fw::Buffer pendingFramer;   //!< Framer frame that arrived while this slot sent a
-                                    //!< beacon: sent by run() once the slot is free
+        Fw::Buffer pendingFramer;   //!< Framer frame that could not be staged behind an FLRC
+                                    //!< burst frame: sent by run() once the slot is free
         ComCfg::FrameContext pendingFramerContext;  //!< Frame context of pendingFramer
 
         // FLRC burst (LR2021_FLRC_BURST, see LR2021Cfg.hpp): once a framer frame
@@ -298,16 +296,24 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     //! up. Never called: always allowed.
     void setTxAllowEntry(const Svc::PolyDbCfg::PolyDbEntry& entry);
 
-    //! Enable TM framing in this component: the beacon frames built from
-    //! beaconIn, and the egress frame-count ownership. \p scid / \p vcid are
-    //! those of the F Prime TM frames (the framer's), \p frameSize the fixed
-    //! TM frame size. From then on every TM frame of that SCID/VCID sent by
-    //! this component (framer frames and beacons, any radio or UART) gets its
-    //! master / virtual channel frame counts re-stamped in send order and its
-    //! FECF recomputed, so beacons slot into one continuous count sequence.
-    //! Without this call beaconIn drops every beacon and framer frames are
-    //! sent untouched.
+    //! Enable the egress frame-count ownership. \p scid / \p vcid are those of
+    //! the F Prime TM frames (the framer's), \p frameSize the fixed TM frame
+    //! size. From then on every TM frame of that SCID/VCID sent by this
+    //! component (any radio, UART, SDR or host) gets its master / virtual
+    //! channel frame counts re-stamped in send order and its FECF recomputed:
+    //! one master channel count per output (physical channel), one virtual
+    //! channel count for all.
+    //! Without this call frames are sent untouched.
     void setTmFraming(U16 scid, U8 vcid, U16 frameSize);
+
+    //! Relay frames (relayIn) that are TM frames of the setTmFraming() SCID
+    //! and size get the shared master channel frame count (their own virtual
+    //! channel count is kept) and their FECF recomputed, so the master channel
+    //! count stays continuous on a radio that sends both framer and relay
+    //! frames (CCSDS 132.0-B: one MC count for every VC). Off by default: a
+    //! relayed TC frame (ground modem uplink) must go out verbatim. Call from
+    //! the topology after setTmFraming().
+    void setRelayMcStamp(bool enable);
 
     //! Select where received packets are forwarded: the Svc.Com dataOut port
     //! (RxSink::DATA_OUT, default / flight) or straight out the byte-stream
@@ -607,21 +613,16 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
                                    const Drv::ByteStreamStatus& recvStatus) override;
 
     //! Handler implementation for sdrReturnIn: an sdrOut frame has been sent.
-    //! A beacon frame frees the beacon slot; a framer frame goes back to the
-    //! framer with a SUCCESS credit.
+    //! The framer frame goes back to the framer with a SUCCESS credit.
     void sdrReturnIn_handler(FwIndexType portNum, Fw::Buffer& fwBuffer) override;
 
     //! Handler implementation for hostReturnIn: a hostOut frame has been
     //! answered for by the host. Same handling as sdrReturnIn.
     void hostReturnIn_handler(FwIndexType portNum, Fw::Buffer& fwBuffer) override;
 
-    //! An sdrOut / hostOut frame is back: free the beacon slot, or return a
-    //! framer frame (with its context) and grant a SUCCESS credit.
+    //! An sdrOut / hostOut frame is back: return the framer frame (with its
+    //! context) and grant a SUCCESS credit.
     void extFrameReturn(Fw::Buffer& fwBuffer, const ComCfg::FrameContext& context);
-
-    //! Handler implementation for beaconIn: copy the beacon packet, return
-    //! the buffer, and send it as a TM frame when its route target is free.
-    void beaconIn_handler(FwIndexType portNum, Fw::Buffer& fwBuffer) override;
 
     //! Handler implementation for relayIn: transmit a complete frame out the
     //! radio verbatim (fire-and-forget), then free the buffer. Async: runs on
@@ -768,21 +769,14 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     //! for the com queues plus the buffer (file) queues of the deployment.
     static constexpr FwIndexType TX_ROUTE_TABLE_SIZE = 8;
 
-    //! Route-table entry of the beacon frames (RouteQueue::BEACON).
-    static constexpr FwIndexType BEACON_ROUTE = 3;
-
     //! Route-table entry of the relayed frames (RouteQueue::RELAY, relayIn).
     static constexpr FwIndexType RELAY_ROUTE = 4;
 
-    //! Largest TM frame this component frames / stamps, in bytes.
+    //! Largest TM frame this component stamps, in bytes.
     static constexpr U16 TM_FRAME_MAX_SIZE = 256;
 
-    //! TM frame overhead around a beacon space packet: TM primary header (6),
-    //! space packet header (6), minimum idle packet (7), FECF (2).
-    static constexpr U16 TM_BEACON_OVERHEAD = 6 + 6 + 7 + 2;
-
-    //! Distinct beacon APIDs with their own space packet sequence count.
-    static constexpr FwIndexType BEACON_APID_SLOTS = 4;
+    //! Smallest TM frame: primary header (6) + FECF (2) + one data byte.
+    static constexpr U16 TM_FRAME_MIN_SIZE = 6 + 2 + 1;
 
     //! Select the TX radio for a downlink frame from its frame context
     //! (route table lookup on comQueueIndex; out-of-table indices -> radio 0).
@@ -829,8 +823,8 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     //! failure the frame is returned with a FAILURE comStatus.
     void startFramerTx(FwIndexType idx, Fw::Buffer& data, const ComCfg::FrameContext& context);
 
-    //! Send the framer frame held back by a beacon on radio \p idx once the
-    //! slot is free (no-op otherwise).
+    //! Send the framer frame held back (pendingFramer) on radio \p idx once
+    //! the slot is free (no-op otherwise).
     void startPendingFramer(FwIndexType idx);
 
     //! FLRC burst: the framer frame just keyed on \p r leaves the slot: return
@@ -859,21 +853,12 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
 
     //! Re-stamp the master / virtual channel frame counts of a TM frame and
     //! recompute its FECF, if it is a frame of the configured SCID/VCID and
-    //! size (see setTmFraming). Call right before the frame is sent.
-    void stampTmFrame(U8* frame, FwSizeType len);
-
-    //! Build the TM frame of the pending beacon packet into m_beaconFrame:
-    //! TM header (counts stamped later), space packet with the beacon's APID
-    //! and its own sequence count, idle-packet fill.
-    void buildBeaconFrame();
-
-    //! Send the pending beacon on its route if the target can take it now
-    //! (radio slot free and in a packet mode, no BER test on it), else keep
-    //! it pending. Called from beaconIn and from run() every tick.
-    void serviceBeacon();
-
-    //! Count and report a beacon that was not sent.
-    void beaconDropped(FwIndexType target);
+    //! size (see setTmFraming). A relay frame (\p relay, see setRelayMcStamp)
+    //! of the configured SCID and size gets the master channel count only.
+    //! The master channel count is that of output \p target (radio index,
+    //! UART_RADIO, SDR_RADIO or HOST_RADIO); the virtual channel count is
+    //! one for all outputs. Call right before the frame is sent.
+    void stampTmFrame(U8* frame, FwSizeType len, FwIndexType target, bool relay = false);
 
     //! Relay: transmit the bytes in \p data verbatim on the RELAY route
     //! (radio 0 unless setTxRoute(RouteQueue::RELAY, ...) says otherwise; a radio,
@@ -962,23 +947,16 @@ class LR2021Manager final : public LR2021ManagerComponentBase {
     U32 m_lbtForcedCount = 0;       //!< Frames sent after maxAttempts busy results
     U32 m_lbtRng = 0x9E3779B9u;     //!< Backoff PRNG state (xorshift32, never 0)
 
-    // TM framing (setTmFraming): beacon frames + egress frame-count ownership
+    // TM framing (setTmFraming): egress frame-count ownership
     bool m_tmFraming = false;       //!< setTmFraming() called
     U16 m_tmScid = 0;               //!< SCID of the F Prime TM frames
     U8 m_tmVcid = 0;                //!< VCID of the F Prime TM frames
     U16 m_tmFrameSize = 0;          //!< Fixed TM frame size
-    U8 m_mcFrameCount = 0;          //!< Next master channel frame count (mod 256)
+    U8 m_mcFrameCount[DISABLED_RADIO] = {0};  //!< Next master channel frame count (mod 256) of
+                                              //!< each output (radio, UART, SDR, host): one per
+                                              //!< physical channel
     U8 m_vcFrameCount = 0;          //!< Next virtual channel frame count (mod 256)
-    U8 m_beaconPacket[TM_FRAME_MAX_SIZE];  //!< Pending beacon packet (descriptor + data)
-    U16 m_beaconPacketLen = 0;      //!< Its length
-    bool m_beaconPending = false;   //!< m_beaconPacket waits for its turn
-    bool m_beaconInFlight = false;  //!< m_beaconFrame is in use by a radio slot, sdrOut or hostOut
-    U8 m_beaconFrame[TM_FRAME_MAX_SIZE];   //!< Beacon TM frame being sent
-    U16 m_beaconApid[BEACON_APID_SLOTS] = {0};  //!< APIDs seen on beaconIn
-    U16 m_beaconSeq[BEACON_APID_SLOTS] = {0};   //!< Next sequence count per APID
-    FwIndexType m_beaconApidCount = 0;          //!< Used entries of m_beaconApid
-    U32 m_beaconTxCount = 0;        //!< Beacon frames sent
-    U32 m_beaconDropCount = 0;      //!< Beacons not sent
+    bool m_relayMcStamp = false;    //!< setRelayMcStamp(): relay TM frames share the MC count
 };
 
 }  // namespace LR2021

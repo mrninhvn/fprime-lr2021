@@ -64,8 +64,7 @@ sequenceDiagram
 
 - **One frame staged, never dropped.** The credit of the staged frame is held until it is
   keyed, so the framer can never hand over more than the FIFO slot can take. A frame that
-  cannot be staged (different length) waits in `pendingFramer` like a frame held back by a
-  beacon.
+  cannot be staged (different length) waits in `pendingFramer` until the slot is free.
 - **Key = `set_tx` only.** The staged frame is already in the FIFO and has the burst's
   length, so no FIFO write and no `set_pkt_params` happen at `TX_DONE` (Semtech re-issues
   `set_pkt_params` only when the length changes).
@@ -79,8 +78,8 @@ sequenceDiagram
 - **Aborts** (`setMode`, TX test, BER test, TX timeout): `burstAbort` drops the frame on
   the air and the staged one (`TxFrameDropped` event each), and grants the held credit so
   the downlink flow stays open (a plain TX failure closes it; a burst abort does not).
-- **Beacon** frames routed to the FLRC radio are not part of a burst: they are sent only
-  when the slot is completely idle.
+- **Relay** frames (`relayIn`) routed to the FLRC radio are not part of a burst: they are sent
+  only when the slot is completely idle.
 - **Keyed on `TX_DONE`, not `TX_TIMESTAMP`.** Semtech's code keys on `TX_TIMESTAMP` (last
   bit), but the datasheet says that IRQ is "only to be used for time-stamping, not for
   changing mode or re-configuring the device".

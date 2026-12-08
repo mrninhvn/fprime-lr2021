@@ -455,7 +455,7 @@ void LR2021Manager ::flrcService(RadioSlot& r) {
 void LR2021Manager ::burstStart(RadioSlot& r) {
 #if LR2021_FLRC_BURST
     if (!r.burstEnabled || (r.mode != RadioMode::FLRC) || !r.workingBuffer.isValid() || r.relayFrame ||
-        r.beaconFrame || (r.workingBuffer.getSize() < FLRC_MIN_PAYLOAD) ||
+        (r.workingBuffer.getSize() < FLRC_MIN_PAYLOAD) ||
         (r.workingBuffer.getSize() > BURST_FRAME_MAX)) {
         return;
     }
@@ -486,7 +486,7 @@ bool LR2021Manager ::burstStage(RadioSlot& r, Fw::Buffer& data, const ComCfg::Fr
     }
     // Not stageable (length differs from the burst's, a frame is staged
     // already, or the burst was turned off meanwhile): hold it until the slot
-    // is free, like a frame held back by a beacon. Its buffer and credit stay
+    // is free (pendingFramer, sent by run()). Its buffer and credit stay
     // out meanwhile.
     if (!r.burstEnabled || r.burstStaged || r.burstCreditHeld || !data.isValid() ||
         (data.getSize() != r.burstLen)) {
@@ -499,7 +499,7 @@ bool LR2021Manager ::burstStage(RadioSlot& r, Fw::Buffer& data, const ComCfg::Fr
     }
     // Write it into the TX FIFO behind the frame on the air and return the
     // framer buffer; the credit is held until the frame is keyed.
-    this->stampTmFrame(data.getData(), data.getSize());
+    this->stampTmFrame(data.getData(), data.getSize(), r.idx);
     const bool written =
         (lr20xx_radio_fifo_write_tx(&r, data.getData(), static_cast<uint16_t>(data.getSize())) == LR20XX_STATUS_OK);
     if (this->isConnected_dataReturnOut_OutputPort(0)) {

@@ -261,19 +261,6 @@ void LR2021Manager ::txComplete(RadioSlot& r, Fw::Success status) {
         ComCfg::FrameContext context = r.workingContext;
         r.workingBuffer = Fw::Buffer();
         r.workingContext = ComCfg::FrameContext();
-        if (r.beaconFrame) {
-            // Beacon frames are outside the com flow and live in m_beaconFrame:
-            // nothing to free, no credit.
-            r.beaconFrame = false;
-            this->m_beaconInFlight = false;
-            if (status == Fw::Success::SUCCESS) {
-                this->m_beaconTxCount++;
-                this->tlmWrite_BeaconTxCount(this->m_beaconTxCount);
-            } else {
-                this->beaconDropped(r.idx);
-            }
-            return;
-        }
         if (r.relayFrame) {
             // Relay frames are outside the com flow: just free the buffer.
             r.relayFrame = false;
@@ -572,12 +559,9 @@ void LR2021Manager ::run_handler(FwIndexType portNum, U32 context) {
         // the idle-channel noise floor.
         this->lbtRun(r);
 
-        // A framer frame held back by a beacon: send it once the slot is free.
+        // A framer frame held back (FLRC burst): send it once the slot is free.
         this->startPendingFramer(i);
     }
-
-    // Pending beacon: on the air as soon as its route target is free.
-    this->serviceBeacon();
 
     // Drive the non-blocking BER test (if one is running): the per-slot
     // service above already cleared txInFlight / tallied any RX_DONE this
@@ -639,9 +623,8 @@ void LR2021Manager ::irqIn_handler(FwIndexType portNum, Os::RawTime& cycleStart)
         default:
             break;
     }
-    // The slot may have been freed by a beacon's TX_DONE.
+    // The slot may have been freed by this TX_DONE.
     this->startPendingFramer(portNum);
-    this->serviceBeacon();
 }
 
 void LR2021Manager ::pingIn_handler(FwIndexType portNum, U32 key) {
@@ -786,7 +769,7 @@ void LR2021Manager ::dataIn_handler(FwIndexType portNum,
     if (idx == UART_RADIO) {
         Fw::Success comSuccess = Fw::Success::FAILURE;
         if (data.isValid() && this->isConnected_drvSendOut_OutputPort(0)) {
-            this->stampTmFrame(data.getData(), data.getSize());
+            this->stampTmFrame(data.getData(), data.getSize(), idx);
             Drv::ByteStreamStatus st = Drv::ByteStreamStatus::SEND_RETRY;
             for (FwIndexType i = 0; (st == Drv::ByteStreamStatus::SEND_RETRY) && (i < UART_RETRY_LIMIT); i++) {
                 st = this->drvSendOut_out(0, data);
@@ -809,7 +792,7 @@ void LR2021Manager ::dataIn_handler(FwIndexType portNum,
         const bool host = (idx == HOST_RADIO);
         const bool connected = host ? this->isConnected_hostOut_OutputPort(0) : this->isConnected_sdrOut_OutputPort(0);
         if (data.isValid() && connected) {
-            this->stampTmFrame(data.getData(), data.getSize());
+            this->stampTmFrame(data.getData(), data.getSize(), idx);
             if (host) {
                 this->m_hostContext = context;
                 this->hostOut_out(0, data);
@@ -839,15 +822,6 @@ void LR2021Manager ::dataIn_handler(FwIndexType portNum,
         return;
     }
 
-    // The radio is sending a beacon (outside the credit flow): hold the frame
-    // and send it from run() once the beacon is done. The single comStatus
-    // credit means at most one framer frame can be waiting here.
-    if (r.beaconFrame && r.workingBuffer.isValid() && !r.pendingFramer.isValid() && data.isValid()) {
-        r.pendingFramer = data;
-        r.pendingFramerContext = context;
-        return;
-    }
-
     this->startFramerTx(idx, data, context);
 }
 
@@ -864,15 +838,14 @@ void LR2021Manager ::startFramerTx(FwIndexType idx, Fw::Buffer& data, const ComC
     // radio is normally idle here; any local failure drops the frame. A busy
     // channel is not a failure: txSend() holds the frame for a backoff and
     // the next credit is granted only once it is on the air.
-    // A frame held back by a beacon may come up after a BER test took this radio: drop it as dataIn would.
+    // A frame held back (FLRC burst) may come up after a BER test took this radio: drop it as dataIn would.
     const bool berOwned = this->m_ber.active && ((idx == this->m_ber.txRadio) || (idx == this->m_ber.rxRadio));
     bool ok = false;
     if (!berOwned && data.isValid() && (data.getSize() > 0) && !r.workingBuffer.isValid() && !r.txInFlight) {
-        this->stampTmFrame(data.getData(), data.getSize());
+        this->stampTmFrame(data.getData(), data.getSize(), idx);
         r.workingBuffer = data;
         r.workingContext = context;
         r.relayFrame = false;
-        r.beaconFrame = false;
         r.txAttempts = 0;
         ok = this->txSend(r);
         if (!ok) {
@@ -916,14 +889,6 @@ void LR2021Manager ::hostReturnIn_handler(FwIndexType portNum, Fw::Buffer& fwBuf
 }
 
 void LR2021Manager ::extFrameReturn(Fw::Buffer& fwBuffer, const ComCfg::FrameContext& context) {
-    if (fwBuffer.getData() == this->m_beaconFrame) {
-        // Beacon frames live in m_beaconFrame: nothing to free, no credit.
-        this->m_beaconInFlight = false;
-        this->m_beaconTxCount++;
-        this->tlmWrite_BeaconTxCount(this->m_beaconTxCount);
-        this->serviceBeacon();
-        return;
-    }
     if (this->isConnected_dataReturnOut_OutputPort(0)) {
         this->dataReturnOut_out(0, fwBuffer, context);
     }
@@ -972,10 +937,11 @@ void LR2021Manager ::relayUplink(Fw::Buffer& data) {
     // The RELAY route (unset: radio 0, the ground uplink relay's target)
     const FwIndexType idx = this->m_txRoute[RELAY_ROUTE];
 
-    // UART target: synchronous send of the verbatim frame (no frame-count re-stamp)
+    // UART target: synchronous send of the frame (only the MC count re-stamped, see setRelayMcStamp)
     if (idx == UART_RADIO) {
         Drv::ByteStreamStatus st = Drv::ByteStreamStatus::OTHER_ERROR;
         if (data.isValid() && (data.getSize() > 0) && this->isConnected_drvSendOut_OutputPort(0)) {
+            this->stampTmFrame(data.getData(), data.getSize(), idx, true);
             st = Drv::ByteStreamStatus::SEND_RETRY;
             for (FwIndexType i = 0; (st == Drv::ByteStreamStatus::SEND_RETRY) && (i < UART_RETRY_LIMIT); i++) {
                 st = this->drvSendOut_out(0, data);
@@ -1021,6 +987,7 @@ void LR2021Manager ::relayUplink(Fw::Buffer& data) {
     const U16 len = data.isValid() ? static_cast<U16>(data.getSize()) : 0;
     bool ok = false;
     if ((len > 0) && !r.workingBuffer.isValid() && !r.txInFlight) {
+        this->stampTmFrame(data.getData(), data.getSize(), idx, true);
         r.workingBuffer = data;
         r.workingContext = ComCfg::FrameContext();
         r.relayFrame = true;
@@ -1255,9 +1222,8 @@ void LR2021Manager ::RadioTxRoute_cmdHandler(FwOpcodeType opCode,
                       (LR2021Manager_RouteTarget::HOST == HOST_RADIO) &&
                       (LR2021Manager_RouteTarget::DISABLED == DISABLED_RADIO),
                   "RouteTarget values must be the route-table targets");
-    static_assert((LR2021Manager_RouteQueue::BEACON == BEACON_ROUTE) && (LR2021Manager_RouteQueue::RELAY == RELAY_ROUTE) &&
-                      (RELAY_ROUTE < TX_ROUTE_TABLE_SIZE),
-                  "RouteQueue BEACON / RELAY values must be their route-table entries");
+    static_assert((LR2021Manager_RouteQueue::RELAY == RELAY_ROUTE) && (RELAY_ROUTE < TX_ROUTE_TABLE_SIZE),
+                  "RouteQueue RELAY value must be its route-table entry");
     if (((target == LR2021Manager_RouteTarget::SDR) && !this->isConnected_sdrOut_OutputPort(0)) ||
         ((target == LR2021Manager_RouteTarget::HOST) && !this->isConnected_hostOut_OutputPort(0))) {
         this->log_WARNING_LO_BadRouteTarget(target);

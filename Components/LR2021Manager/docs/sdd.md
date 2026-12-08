@@ -206,7 +206,11 @@ Convolutional and concatenated RS+CC were ruled out by the 10 kbps symbol-rate c
 
 ## RF Allowed Flag
 
-With `setTxAllowEntry(entry)` and `getPoly` connected, the radios transmit only while that PolyDb entry (U8, read every `LR2021_TX_ALLOW_TICKS` run ticks) is valid and not 0. Until then frames, relay and beacon to a radio are discarded and CW / `RadioTxTest` / `RadioBerTest` transmission is refused; RX and the UART / SDR / host routes work as usual. A `NICERF` module never transmits on S-band (it only has the UHF antenna): the same TX is discarded / refused, RX on S-band stays possible. The rotation of the radios in LEOP is in `Vspc.ComSequence` (lib/fprime-vspc-com).
+With `setTxAllowEntry(entry)` and `getPoly` connected, the radios transmit only while that PolyDb entry (U8, read every `LR2021_TX_ALLOW_TICKS` run ticks) is valid and not 0. Until then frames and relay frames to a radio are discarded and CW / `RadioTxTest` / `RadioBerTest` transmission is refused; RX and the UART / SDR / host routes work as usual. A `NICERF` module never transmits on S-band (it only has the UHF antenna): the same TX is discarded / refused, RX on S-band stays possible. The rotation of the radios in LEOP is in `Vspc.ComSequence` (lib/fprime-vspc-com).
+
+## TM Frame Counts
+
+After `setTmFraming(scid, vcid, frameSize)` the component owns the frame counts at egress (`LR2021TmFrame.cpp`): every TM frame of that SCID/VCID it sends (any radio, UART, SDR or host) gets the next master / virtual channel frame count and a new FECF, in send order. The master channel count is kept per output, each output being its own physical channel; the virtual channel count is one for all outputs. With `setRelayMcStamp(true)` a relay frame (`relayIn`) that is a TM frame of that SCID and size, on another virtual channel, gets the master channel count of its output too (CCSDS 132.0-B: one MC count for every VC on a physical channel); its virtual channel count is the sender's. Off by default, so a relayed TC frame (ground modem uplink) goes out verbatim.
 
 ## Events / Telemetry
 
